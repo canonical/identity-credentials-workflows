@@ -3,128 +3,239 @@ name: Charm Integration Tests
 on:
   workflow_call:
     inputs:
-      artifacts-key:
-        description: Artifact key prefix from charm-build workflow
+      workflows-ref:
+        description: Ref of identity-credentials-workflows to take common.just from. Use the same tag as this workflow.
         required: true
         type: string
-      charm-name:
-        description: Charm name (used for log collection)
+      artifacts-key:
+        description: Name (or glob pattern) of the artifact(s) containing the built charm, e.g. the charm-build artifacts-key output
+        required: true
+        type: string
+      substrate:
+        description: Juju substrate to test on (k8s or machine)
         required: true
         type: string
       path:
-        description: Path to the charm directory
+        description: Path to the charm directory (for monorepos)
         required: false
         default: .
         type: string
-      tox-targets:
-        description: Comma-separated list of tox integration targets
+      arch:
+        description: Architecture of the charm under test
         required: false
-        default: integration
+        default: amd64
         type: string
-      microk8s-channel:
-        description: MicroK8s snap channel
+      runner:
+        description: >
+          GitHub Actions runner label(s) as a JSON string. Use a JSON array for self-hosted
+          runners, e.g. '["self-hosted", "linux", "ARM64", "medium", "noble"]'
         required: false
-        default: 1.32-strict/stable
+        default: '"ubuntu-24.04"'
         type: string
-      juju-channel:
-        description: Juju snap channel
+      bases:
+        description: JSON list of Ubuntu bases to test, e.g. '["22.04", "24.04"]'. '[""]' expects a single charm for the arch.
         required: false
-        default: 3.6/stable
+        default: '[""]'
         type: string
-      node-size:
-        description: Size of self-hosted runner (medium, large, xlarge)
+      juju-channels:
+        description: JSON list of Juju snap channels to test, e.g. '["3.6/stable", "4.0/stable"]'
         required: false
-        default: large
+        default: '["3.6/stable"]'
         type: string
-      container-name:
-        description: Container name for log collection on failure
+      juju-channels-allow-failure:
+        description: JSON list of Juju channels whose failures don't fail the workflow, e.g. '["4.0/stable"]'
+        required: false
+        default: "[]"
+        type: string
+      split-suites:
+        description: Run each tests/integration/test_*.py module in its own job
+        required: false
+        default: false
+        type: boolean
+      suites:
+        description: JSON list of test modules to run, one job each (e.g. '["test_core"]'). Overrides split-suites.
         required: false
         default: ""
         type: string
-      charm-config-path:
-        description: Config file path for debugging on failure
+      exclude:
+        description: >
+          JSON list of matrix combinations to skip, using the keys base, juju-channel and suite,
+          e.g. '[{"suite": "test_upgrade", "base": "26.04"}]'
+        required: false
+        default: "[]"
+        type: string
+      extra-args:
+        description: >
+          Extra arguments passed to the integration tests, parsed with shell rules. Environment variables
+          are expanded, e.g. '--base=ubuntu@$CHARM_BASE'
+        required: false
+        default: ""
+        type: string
+      extra-artifacts:
+        description: Name (or glob pattern) of extra artifacts from this run to download into built/extra, e.g. a requirer charm
+        required: false
+        default: ""
+        type: string
+      results-path:
+        description: Path, relative to path, uploaded as test-results-<job> after every run (e.g. allure-results)
         required: false
         default: ""
         type: string
 
 jobs:
-  validate-inputs:
+  setup:
+    name: Setup Test Matrix
     runs-on: ubuntu-24.04
-    steps:
-      - name: Validate node size
-        if: ${{ !contains(fromJSON('["medium", "large", "xlarge"]'), inputs.node-size) }}
-        run: |
-          echo "Invalid node-size: ${{ inputs.node-size }}"
-          exit 1
-
-  integration-test:
-    name: Run Integration Tests (${{ inputs.tox-targets }})
-    runs-on: [self-hosted, amd64, "${{ inputs.node-size }}", jammy]
-    needs: validate-inputs
+    outputs:
+      suites: ${{ steps.suites.outputs.suites }}
     steps:
       - name: Checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-        with:
-          fetch-depth: 0
+        if: ${{ inputs.suites == '' && inputs.split-suites }}
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
 
-      - name: Setup operator environment (microk8s)
-        uses: charmed-kubernetes/actions-operator@main
-        with:
-          juju-channel: ${{ inputs.juju-channel }}
-          provider: microk8s
-          channel: ${{ inputs.microk8s-channel }}
-          microk8s-addons: "dns hostpath-storage metallb:10.64.140.43-10.64.140.49"
+      - name: Determine test suites
+        id: suites
+        env:
+          SUITES: ${{ inputs.suites }}
+          SPLIT_SUITES: ${{ inputs.split-suites }}
+          TESTS_DIR: ${{ inputs.path }}/tests/integration
+        run: |
+          set -euo pipefail
+          if [[ -n "$SUITES" ]]; then
+            suites="$(jq -c . <<< "$SUITES")"
+          elif [[ "$SPLIT_SUITES" == "true" ]]; then
+            suites="$(find "$TESTS_DIR" -maxdepth 1 -name 'test_*.py' -printf '%f\n' \
+              | sed 's/\.py$//' | sort | jq -R . | jq -s -c .)"
+          else
+            suites='[""]'
+          fi
+          echo "suites=$suites"
+          echo "suites=$suites" >> "$GITHUB_OUTPUT"
 
-      - name: Download charm artifacts
+  integration-test:
+    name: >-
+      Integration (${{ inputs.substrate }}, ${{ inputs.arch }}${{
+      matrix.base && format(', {0}', matrix.base) || '' }}, juju ${{ matrix.juju-channel }}${{
+      matrix.suite && format(', {0}', matrix.suite) || '' }})
+    needs: setup
+    runs-on: ${{ fromJson(inputs.runner) }}
+    timeout-minutes: 120
+    continue-on-error: ${{ contains(fromJSON(inputs.juju-channels-allow-failure), matrix.juju-channel) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        base: ${{ fromJSON(inputs.bases) }}
+        juju-channel: ${{ fromJSON(inputs.juju-channels) }}
+        suite: ${{ fromJSON(needs.setup.outputs.suites) }}
+        exclude: ${{ fromJSON(inputs.exclude) }}
+    env:
+      SUBSTRATE: ${{ inputs.substrate }}
+      CHARM_BASE: ${{ matrix.base }}
+      CHARM_ARCH: ${{ inputs.arch }}
+      JUJU_CHANNEL: ${{ matrix.juju-channel }}
+      TEST_MODULE: ${{ matrix.suite }}
+      WORKING_DIRECTORY: ${{ inputs.path }}
+    steps:
+      - name: Install just
+        uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+        with:
+          just-version: 1.51.0
+
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+
+      - name: Checkout justfiles from identity-credentials-workflows
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          repository: canonical/identity-credentials-workflows
+          ref: ${{ inputs.workflows-ref }}
+          path: shared-workflows
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            common.just
+            scripts/
+
+      # same as the prepare action, which can't be used here without pinning it to a release
+      - name: Merge justfiles
+        run: |
+          mkdir -p scripts
+          cp -rn shared-workflows/scripts/* scripts/
+          touch justfile
+          cat shared-workflows/common.just justfile > justfile.tmp && mv justfile.tmp justfile
+          just --list > /dev/null
+
+      - name: Determine job id
+        id: job
+        env:
+          BASE: ${{ matrix.base }}
+          SUITE: ${{ matrix.suite }}
+        run: |
+          path_id=""
+          if [[ "$WORKING_DIRECTORY" != "." ]]; then
+            path_id="${WORKING_DIRECTORY#./}"
+            path_id="${path_id%/}-"
+          fi
+          job_id="${path_id}${SUBSTRATE}-${CHARM_ARCH}-${BASE:-any}-juju-${JUJU_CHANNEL}-${SUITE:-all}"
+          echo "id=${job_id//[^A-Za-z0-9._-]/-}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup toolchains and bootstrap Juju
+        env:
+          TOOLCHAINS: python juju-${{ inputs.substrate }}
+          LXD_CHANNEL: 5.21/stable
+        run: just "working-directory=$WORKING_DIRECTORY" setup
+
+      - name: Download charm under test
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          pattern: ${{ inputs.artifacts-key }}-*
+          pattern: ${{ inputs.artifacts-key }}
           merge-multiple: true
+          path: ${{ inputs.path }}/built
 
-      - name: Set CHARM_PATH environment variable
-        run: |
-          CHARM_PATH="${{ github.workspace }}/${{ inputs.path }}"
-          echo "CHARM_PATH=$CHARM_PATH" >> "$GITHUB_ENV"
+      - name: Download extra artifacts
+        if: ${{ inputs.extra-artifacts != '' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: ${{ inputs.extra-artifacts }}
+          merge-multiple: true
+          path: ${{ inputs.path }}/built/extra
 
-      - name: Install dependencies
+      - name: Find charm under test
+        id: charm
         run: |
-          sudo snap install astral-uv --classic
-          uv tool install tox --with tox-uv
+          charm="$(just "working-directory=$WORKING_DIRECTORY" find-charm)"
+          echo "using charm $charm"
+          echo "path=$charm" >> "$GITHUB_OUTPUT"
+
+      - name: Run pre-integration-test hook
+        env:
+          CHARM_FILE_NAME: ${{ steps.charm.outputs.path }}
+        run: just "working-directory=$WORKING_DIRECTORY" pre-integration-test
 
       - name: Run integration tests
-        working-directory: ${{ inputs.path }}
-        run: |
-          for target in $(echo "${{ inputs.tox-targets }}" | tr ',' ' '); do
-            tox -e "$target" -- --model testing
-          done
+        env:
+          CHARM_ENABLED: "true"
+          CHARM_FILE_NAME: ${{ steps.charm.outputs.path }}
+          EXTRA_ARGS: ${{ inputs.extra-args }}
+        run: just "working-directory=$WORKING_DIRECTORY" test-integration
 
-      - name: Get contexts
+      - name: Collect logs
         if: failure()
-        run: kubectl config view
+        env:
+          INTEGRATION_LOGS_DIR: ${{ github.workspace }}/integration-logs
+        run: just "working-directory=$WORKING_DIRECTORY" collect-integration-logs
 
-      - name: Get juju status
+      - name: Upload logs
         if: failure()
-        run: juju status --relations
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: integration-logs-${{ steps.job.outputs.id }}
+          path: ${{ github.workspace }}/integration-logs
+          if-no-files-found: ignore
 
-      - name: Dump logs
-        if: failure()
-        uses: canonical/charming-actions/dump-logs@main
-
-      - name: Get juju logs for the charm
-        if: failure()
-        run: juju debug-log --replay --include "${{ inputs.charm-name }}/0"
-
-      - name: Get container logs
-        if: failure() && inputs.container-name != ''
-        run: |
-          kubectl logs "${{ inputs.charm-name }}-0" -c "${{ inputs.container-name }}" -n testing
-
-      - name: Get config file
-        if: failure() && inputs.charm-config-path != '' && inputs.container-name != ''
-        run: |
-          juju ssh "${{ inputs.charm-name }}/0" "PYTHONPATH=agents/unit-${{ inputs.charm-name }}-0/charm/venv/ python3 -c '
-          from ops import pebble
-          p = pebble.Client(\"/charm/containers/${{ inputs.container-name }}/pebble.socket\")
-          f = p.pull(\"${{ inputs.charm-config-path }}\")
-          print(f.read())
-          '"'
+      - name: Upload test results
+        if: ${{ always() && inputs.results-path != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: test-results-${{ steps.job.outputs.id }}
+          path: ${{ inputs.path }}/${{ inputs.results-path }}
+          if-no-files-found: ignore

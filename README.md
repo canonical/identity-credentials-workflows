@@ -37,7 +37,7 @@ The actions for continuous integration are designed to adapt to any of our proje
 
 We use a common.just file from [just.systems](https://just.systems/) to keep all of our actions consistent in our repos. The actions will call predetermined just recipes for all repos. Overrides can be used to customize the actions for a specific repo.
 
-There are 6 main just recipes that our GitHub Actions call for CI tasks (plus `setup` for installing toolchains). They are:
+There are 6 main just recipes that our GitHub Actions call for CI tasks (plus `setup` for installing toolchains). The charm integration test workflow also calls a few more, described under [Charm integration tests](#charm-integration-tests). The main ones are:
 
 ### Code Health
 
@@ -60,6 +60,36 @@ All build artifacts should be stored with the name `{{project_name}}-{{arch}}-{{
 ### Integration Test
 
 The integration test script is designed to run the integration tests for the project. It usually requires the built artifact to run as well as the use of a CLI tool. Any test that requires the built artifact should inherently be considered an integration test.
+
+#### Charm integration tests
+
+Charms can call the `charm-integration-test.yaml` reusable workflow. It bootstraps Juju with concierge on Canonical Kubernetes (`substrate: k8s`) or LXD (`substrate: machine`), finds the built charm for each base of the given architecture, runs `tox -e integration`, and uploads logs on failure. Call it once per architecture.
+
+```yaml
+integration-test:
+  needs: build
+  uses: canonical/identity-credentials-workflows/.github/workflows/charm-integration-test.yaml@vX.Y.Z
+  with:
+    workflows-ref: vX.Y.Z                       # same tag as above
+    artifacts-key: ${{ needs.build.outputs.artifacts-key }}
+    substrate: k8s
+    path: k8s                                   # monorepos
+    bases: '["22.04", "24.04"]'
+    juju-channels: '["3.6/stable", "4.0/stable"]'
+    split-suites: true                          # one job per tests/integration/test_*.py
+    extra-args: '--base=ubuntu@$CHARM_BASE'
+```
+
+`extra-args` is split with shell quoting rules and expands environment variables, but doesn't run commands. For example, `--kv_requirer_charm_path=built/extra/vault-kv-requirer_ubuntu@$CHARM_BASE-amd64.charm` points at a charm downloaded with `extra-artifacts`. Don't build it from untrusted input such as `github.event` data.
+
+To skip some combinations, pass `exclude`, e.g. `'[{"suite": "test_upgrade_first", "base": "26.04"}]'`.
+
+Each test job runs these `common.just` recipes, which a charm's justfile can override:
+
+- `find-charm`: prints the charm matching `CHARM_BASE` and `CHARM_ARCH` in `built/`.
+- `pre-integration-test`: does nothing by default. Override it to install suite-specific dependencies, using `TEST_MODULE`, `SUBSTRATE`, `JUJU_CHANNEL`, `CHARM_BASE`, `CHARM_ARCH` and `CHARM_FILE_NAME`.
+- `test-integration-charm`: runs `tox -e integration -- --charm_path <charm>`, restricted to `TEST_MODULE` and followed by `EXTRA_ARGS`.
+- `collect-integration-logs`: runs only when a job fails, and gathers charmcraft logs, `juju status`, debug logs and crashdumps of every model.
 
 ### Publish
 
