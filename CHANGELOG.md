@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.2.1](https://github.com/canonical/identity-credentials-workflows/compare/v3.2.0...v3.2.1) (2026-12-01)
+
+
+### Bug Fixes
+
+* Create an issue only for critical CVEs ([#119](https://github.com/canonical/identity-credentials-workflows/issues/119)) ([f8d7a85](https://github.com/canonical/identity-credentials-workflows/commit/f8d7a854c5a91f2a3dec03b63260764726e87687))
+
 ## [3.2.0](https://github.com/canonical/identity-credentials-workflows/compare/v3.1.7...v3.2.0) (2026-11-17)
 
 
