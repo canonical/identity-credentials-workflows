@@ -68,12 +68,17 @@ setup:
                 yq -i '.providers.k8s.enable = true | .providers.k8s.bootstrap = true' "$config"
                 yq -i '.providers.lxd.enable = true' "$config"
                 [ -n "${K8S_CHANNEL:-}" ] && yq -i ".providers.k8s.channel = \"${K8S_CHANNEL}\"" "$config"
-                [ -n "${JUJU_CHANNEL:-}" ] && yq -i ".juju.channel = \"${JUJU_CHANNEL}\"" "$config"
+                # concierge's k8s preset settings: a load balancer (replaces metallb), local storage and networking
+                yq -i '.providers.k8s.bootstrap-constraints.root-disk = "2G"' "$config"
+                yq -i '.providers.k8s.features.load-balancer.l2-mode = "true"' "$config"
+                yq -i '.providers.k8s.features.load-balancer.cidrs = "10.43.45.0/28"' "$config"
+                yq -i '.providers.k8s.features.local-storage = {} | .providers.k8s.features.network = {}' "$config"
+                {{ j }} configure-juju "$config"
                 ;;
             juju-machine)
                 yq -i '.providers.lxd.enable = true | .providers.lxd.bootstrap = true' "$config"
                 [ -n "${LXD_CHANNEL:-}" ] && yq -i ".providers.lxd.channel = \"${LXD_CHANNEL}\"" "$config"
-                [ -n "${JUJU_CHANNEL:-}" ] && yq -i ".juju.channel = \"${JUJU_CHANNEL}\"" "$config"
+                {{ j }} configure-juju "$config"
                 ;;
             *) echo "unknown toolchain: $toolchain" >&2; exit 1;;
         esac
@@ -95,6 +100,17 @@ setup:
         sudo concierge prepare -c "$config"
     fi
 
+# add the juju settings shared by every juju toolchain to a concierge configuration
+[private]
+configure-juju config:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    config="$1"
+
+    [ -n "${JUJU_CHANNEL:-}" ] && yq -i ".juju.channel = \"${JUJU_CHANNEL}\"" "$config"
+    # the default 20-minute bootstrap timeout is too short on busy CI runners
+    yq -i '.juju.extra-bootstrap-args = "--config bootstrap-timeout=1800"' "$config"
+    yq -i '.juju.model-defaults.test-mode = "true"' "$config"
 
 [private]
 install-bun:
@@ -402,7 +418,84 @@ test-integration-charm: install-python
     echo "running integration test for $CHARM_FILE_NAME"
 
     uv tool install tox --with tox-uv
-    tox -e integration -- --charm_path "$CHARM_FILE_NAME"
+    args=(--charm_path "$CHARM_FILE_NAME")
+
+    # TEST_MODULE (e.g. test_core) runs only that module, by ignoring every other one,
+    # since tox passes the whole test directory to pytest
+    if [ -n "${TEST_MODULE:-}" ]; then
+        for f in tests/integration/test_*.py; do
+            [ "$(basename "$f" .py)" = "$TEST_MODULE" ] || args+=(--ignore="$f")
+        done
+    fi
+
+    # EXTRA_ARGS is split with shell quoting rules and expands environment variables
+    # (e.g. "--base=ubuntu@$CHARM_BASE"), but never runs commands
+    if [ -n "${EXTRA_ARGS:-}" ]; then
+        parsed="$(mktemp)"
+        python3 -c 'import os, shlex, sys; sys.stdout.write("\0".join(shlex.split(os.path.expandvars(os.environ["EXTRA_ARGS"]))))' > "$parsed"
+        mapfile -d '' -t extra_args < "$parsed"
+        rm -f "$parsed"
+        args+=("${extra_args[@]}")
+    fi
+
+    tox -e integration -- "${args[@]}"
+
+# print the path of the built charm in built/ for CHARM_BASE and CHARM_ARCH
+find-charm:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    shopt -s nullglob
+
+    name="$(yq -r '.name' charmcraft.yaml)"
+    arch="${CHARM_ARCH:-amd64}"
+
+    if [ -n "${CHARM_BASE:-}" ]; then
+        charms=(built/"${name}"_*ubuntu@"${CHARM_BASE}"-"${arch}".charm)
+    else
+        charms=(built/"${name}"_*"${arch}"*.charm)
+    fi
+    if [ "${#charms[@]}" -ne 1 ]; then
+        echo "expected exactly one $name charm for base '${CHARM_BASE:-any}' and arch '$arch' in built/, found ${#charms[@]}:" >&2
+        ls -1 built >&2 || true
+        exit 1
+    fi
+    echo "${charms[0]}"
+
+# hook run before the charm integration tests; override it to prepare suite-specific dependencies
+pre-integration-test:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    echo "no pre-integration-test steps defined"
+
+# collect juju status, debug logs, crashdumps and charmcraft logs into INTEGRATION_LOGS_DIR
+collect-integration-logs:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    out="${INTEGRATION_LOGS_DIR:-integration-logs}"
+    mkdir -p "$out"
+
+    cp ~/.local/state/charmcraft/log/*.log "$out"/ 2>/dev/null
+    cp juju-crashdump-*.tar.xz juju-debug.log juju-units.yaml "$out"/ 2>/dev/null
+
+    if ! command -v juju >/dev/null; then
+        exit 0
+    fi
+    juju controllers > "$out/juju-controllers.txt" 2>&1
+    models=$(juju models --format json 2>/dev/null | jq -r '.models[]?."short-name"' 2>/dev/null | grep -v '^controller$')
+    crashdump=false
+    if sudo snap install juju-crashdump --classic >/dev/null 2>&1; then
+        crashdump=true
+    fi
+    for model in $models; do
+        echo "collecting logs for model $model"
+        juju status -m "$model" --relations --storage > "$out/juju-status-$model.txt" 2>&1
+        juju debug-log -m "$model" --replay --no-tail > "$out/juju-debug-log-$model.txt" 2>&1
+        if [ "$crashdump" = true ]; then
+            (cd "$out" && timeout 600 juju-crashdump -m "$model" -a debug-layer -a config) \
+                || echo "juju-crashdump failed for model $model"
+        fi
+    done
+    exit 0
 
 [private]
 test-integration-snap:
