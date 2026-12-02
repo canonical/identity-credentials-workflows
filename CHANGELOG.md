@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.3.0](https://github.com/canonical/identity-credentials-workflows/compare/v3.2.1...v3.3.0) (2026-12-02)
+
+
+### Features
+
+* rebuild charm integration test workflow with Juju version matrix ([#121](https://github.com/canonical/identity-credentials-workflows/issues/121)) ([3c6f8b4](https://github.com/canonical/identity-credentials-workflows/commit/3c6f8b403261523215f028a6ca37b086b3a554b4))
+
 ## [3.2.1](https://github.com/canonical/identity-credentials-workflows/compare/v3.2.0...v3.2.1) (2026-12-01)
 
 
